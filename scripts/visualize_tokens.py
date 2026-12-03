@@ -62,7 +62,23 @@ def patch_pca_rgb(patches: torch.Tensor) -> torch.Tensor:
     [0, 1] (clipping the 1% tails helps). Then try removing each frame's mean
     token before the PCA and compare the two figures. What changes, and why?
     """
-    raise NotImplementedError
+
+    T,h,w,D = patches.shape
+    A = patches.reshape((-1,D))
+    B = patches[-1].reshape((-1,D)) # Compute pca with last frame only to get temporally consistent colors
+    pca = torch.pca_lowrank(B, center=True)
+    V = pca[2][:,:3].T
+    rgb = []
+    for v in V:
+        v = v * torch.sign(v[v.abs().argmax()])  # fixes the arbitrary sign of the component
+        c = A@v
+        lo, hi = c.quantile(0.01), c.quantile(0.99)
+        c = ((c - lo) / (hi - lo)).clamp(0, 1)
+        rgb.append(c)
+
+    rgb_tensor = torch.stack(rgb,dim=-1)
+    rgb_tensor = rgb_tensor.reshape((T,h,w,3))
+    return rgb_tensor
 
 
 # ---------------------------------------------------------------------------
@@ -76,7 +92,10 @@ def query_similarity(patches: torch.Tensor, t: int, h: int, w: int) -> torch.Ten
     lights up in the other frames. See Figure 5 of the LeVJEPA paper. As for
     the PCA, compare raw tokens with tokens whose per-frame mean is removed.
     """
-    raise NotImplementedError
+    patches = patches - patches.mean(dim=(1,2), keepdim=True)
+    x = torch.nn.functional.normalize(patches, dim=-1)
+    return x @ x[t, h, w]
+
 
 
 # ---------------------------------------------------------------------------
