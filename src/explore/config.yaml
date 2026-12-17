@@ -1,0 +1,47 @@
+# Settings for the "does LeVJEPA know the direction of time?" experiments.
+seed: 0
+video_dir: /Data/aurelien.castillon/SSv2/20bn-something-something-v2
+label_dir: /Data/aurelien.castillon/SSv2/labels
+ucf_dir: /Data/aurelien.castillon/UCF101/UCF-101
+feature_dir: /Data/aurelien.castillon/features/reverse   # cache, not in git
+figure_dir: results/reverse
+
+batch_size: 16
+num_workers: 8
+shift_frames: 6          # source frames (12 fps), so 0.5 s: the "harmless change" reference
+
+# Videos per class. "focus" = every class named in the pairs below.
+train_focus: 100
+train_other: 40
+val_focus: 40
+val_other: 12
+ucf_per_class: 10
+
+# [A, B, name]: playing B backwards should look like A, and vice versa.
+mirror_pairs:
+  - [46, 5, "Opening / Closing"]
+  - [172, 14, "Unfolding / Folding"]
+  - [171, 6, "Uncovering / Covering"]
+  - [148, 106, "Taking out of / Putting into"]
+  - [7, 4, "Digging out / Burying"]
+  - [89, 49, "Pulling out / Plugging in"]
+  - [85, 104, "Pulling from behind / Putting behind"]
+  - [47, 109, "Picking up / Putting on surface"]
+  - [45, 43, "Moving up / down"]
+  - [93, 94, "Pushing left-right / right-left"]
+  - [86, 87, "Pulling left-right / right-left"]
+  - [40, 42, "Moving away from / closer to sth"]
+  - [36, 37, "Two things apart / together"]
+  - [41, 44, "Moving away from / towards camera"]
+  - [32, 0, "Camera moving away / approaching"]
+  - [166, 167, "Camera turning left / right"]
+  - [168, 165, "Camera turning up / down"]
+
+# Similar-looking classes that are NOT each other's time reversal.
+control_pairs:
+  - [17, 18, "Holding behind / in front of"]
+  - [19, 20, "Holding next to / over"]
+  - [126, 127, "Showing next to / on top of"]
+  - [125, 130, "Showing behind / inside"]
+  - [143, 170, "Squeezing / Twisting"]
+  - [15, 55, "Hitting / Poking"]
