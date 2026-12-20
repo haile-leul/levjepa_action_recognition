@@ -1,0 +1,334 @@
+\documentclass[10pt]{article}
+\usepackage[margin=2cm]{geometry}
+\usepackage{amsmath,amssymb,booktabs,enumitem,hyperref,microtype,array}
+\usepackage[T1]{fontenc}
+\setlist{nosep,leftmargin=1.4em}
+\makeatletter  % keep a heading with the lines that follow it (the needspace package is not installed here)
+\newcommand{\needspace}[1]{\par\penalty-100\begingroup\setlength{\dimen@}{#1}\vskip\z@\@plus\dimen@\penalty-100\vskip\z@\@plus-\dimen@\vskip\dimen@\penalty9999\vskip-\dimen@\vskip\z@skip\endgroup}
+\makeatother
+\emergencystretch=3em
+\setlength{\parindent}{0pt}\setlength{\parskip}{4pt}
+\newcommand{\cls}{\mathbf{c}}
+\newcommand{\pv}{\mathbf{p}}
+\newcommand{\rev}{\operatorname{rev}}
+\newcommand{\flip}{\operatorname{flip}}
+\newcommand{\ns}{\operatorname{s}}
+\newcommand{\cs}{\bar{\operatorname{s}}}
+\newcommand{\hd}[1]{\par\needspace{5\baselineskip}\smallskip\textbf{#1}\par}
+
+\title{Does LeVJEPA know the direction of time?\\[2pt]\large Ten experiments on reversed SSv2 videos}
+\author{}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+\vspace{-2em}
+
+\section*{Common notation}
+
+\textbf{Encoder.} LeVJEPA-VideoMix-Large (ViT-L/16, 24 blocks, $D=1024$, block-causal attention, rotary positions), frozen, in bfloat16.
+
+\textbf{Clip.} $x \in \mathbb{R}^{16\times 3\times 224\times 224}$: 16 frames taken every 2nd source frame from the middle of the video
+(about 6\,fps on SSv2, about 2.6\,s), short side resized to 224, centre crop, ImageNet normalisation.
+
+\textbf{Encoder output.} $\cls(x)\in\mathbb{R}^{1024}$ is the \texttt{[cls]} token of the last layer (after the final LayerNorm), and
+$P_{t,i}(x)\in\mathbb{R}^{1024}$ the patch token of frame $t\in\{0..15\}$ and patch $i\in\{1..196\}$ (14$\times$14 grid). Then
+\[
+\pv(x)=\frac{1}{16\cdot196}\sum_{t=0}^{15}\sum_{i=1}^{196}P_{t,i}(x)\in\mathbb{R}^{1024},
+\qquad
+\pv_t(x)=\frac{1}{196}\sum_{i=1}^{196}P_{t,i}(x)\in\mathbb{R}^{1024}.
+\]
+
+\textbf{Clip manipulations.}
+\begin{itemize}
+\item reversal: $\rev(x)_t=x_{15-t}$
+\item left-right mirroring: $\flip(x)$
+\item shuffle: a random permutation of the 16 frames
+\item static: the middle frame repeated 16 times
+\item shift: the same 16 frames moved by up to 6 source frames (0.5\,s)
+\end{itemize}
+
+\textbf{Similarities.}
+\begin{itemize}
+\item normalised scalar product: $\ns(u,v)=\dfrac{u}{\|u\|}\cdot\dfrac{v}{\|v\|}$
+\item centred version: $\cs(u,v)=\ns(u-\mu,\,v-\mu)$, where $\mu$ is the mean feature over the forward training clips
+\end{itemize}
+
+\textbf{Linear probe} (the only trained layer, no hidden layer).
+\begin{itemize}
+\item Input $f\in\mathbb{R}^{1024}$, standardised with the training mean $m$ and standard deviation $\sigma$:
+$z=W\,(f-m)/\sigma+b$, with $W\in\mathbb{R}^{K\times1024}$ and $b\in\mathbb{R}^{K}$.
+\item Size: $K=2$ gives 2{,}050 parameters, $K=174$ gives 178{,}350.
+\item Loss: $\mathrm{CE}(z,y)+\tfrac{\lambda}{2}\|W\|^2$, minimised with L-BFGS (200 iterations, strong Wolfe line search).
+\item $\lambda\in\{10^{-4},10^{-3},10^{-2},10^{-1},1\}$ is chosen on 20\% of the training videos, then the probe is refitted on all of them.
+\item A clip and its reversal always fall on the same side of that split.
+\end{itemize}
+
+\textbf{Data.}
+\begin{itemize}
+\item Probes are fitted on 9{,}720 clips of the SSv2 \emph{train} split and tested on 3{,}368 clips of the \emph{validation} split.
+\item Classes in the pairs below have 100 training and 40 validation clips each; the other classes have 40 and 12.
+\item 17 \emph{mirror pairs} are classes that are each other's time reversal:
+opening/closing, unfolding/folding, uncovering/covering, taking out/putting into, digging out/burying,
+pulling out/plugging in, pulling from behind/putting behind, picking up/putting on a surface, moving up/down,
+pushing left$\to$right/right$\to$left, pulling left$\to$right/right$\to$left, moving away from/closer to something,
+two things apart/together, moving away from/towards the camera, camera moving away/approaching,
+camera turning left/right, camera turning up/down.
+\item 6 \emph{control pairs} are similar classes that are not reversals:
+holding behind/in front of, holding next to/over, showing next to/on top of, showing behind/inside, squeezing/twisting, hitting/poking.
+\end{itemize}
+Brackets give 95\% bootstrap intervals. Code: \texttt{src/test\_reverse.py} (experiment 1), \texttt{src/explore/} (2--10).
+Figures: \texttt{results/reverse/}.
+
+% ------------------------------------------------------------------
+\section{Opening vs reversed closing (the original test)}
+\hd{Hypothesis} The \texttt{[cls]} token knows the direction of time.
+\hd{Experiment} Compare ``Opening something'' clips with ``Closing something'' clips, played forwards and backwards. If \texttt{[cls]}
+encodes time, reversed closing should be more similar to opening than closing is.
+\hd{Details} $x\in$ class 46 (``Opening something''), $y\in$ class 5 (``Closing something''). Compare
+\[
+\frac{1}{n^2}\sum_{x,y}\ns\big(\cls(x),\cls(y)\big)
+\qquad\text{with}\qquad
+\frac{1}{n^2}\sum_{x,y}\ns\big(\cls(x),\cls(\rev(y))\big).
+\]
+The original script used $n=32$ training clips per class. Its printed averages were not saved, so the
+numbers below come from a repeat on $n=40$ validation clips per class.
+\hd{Results}
+\begin{center}\begin{tabular}{lcc}\toprule
+& $y$ forwards & $y$ reversed\\\midrule
+$\ns$ (normalised scalar product) & 0.865 & 0.866\\
+$\cs$ (centred) & 0.358 & 0.362\\\bottomrule\end{tabular}\end{center}
+For reference, two random videos of different classes give $\ns=0.82$.
+\hd{Interpretation} No detectable effect. This does not yet show that \texttt{[cls]} ignores time:
+$\ns$ is dominated by what all videos share (0.82 for unrelated videos), and the change we look for is far smaller.
+
+% ------------------------------------------------------------------
+\section{The same test on 23 pairs}
+\hd{Hypothesis} The null result is specific to opening/closing.
+\hd{Experiment} Repeat experiment 1 on all pairs. Mirror pairs should get closer when one side is reversed; control pairs should not.
+\hd{Details} For a pair $(A,B)$, with $x\in A$ and $y\in B$:
+\[
+\Delta=\tfrac12\,\mathrm{mean}_{x,y}\big[\cs(\cls(x),\cls(\rev y))-\cs(\cls(x),\cls(y))\big]
++\tfrac12\,\mathrm{mean}_{x,y}\big[\cs(\cls(y),\cls(\rev x))-\cs(\cls(y),\cls(x))\big].
+\]
+\hd{Results}
+\begin{itemize}
+\item Mean $\Delta$: $+0.008$ for the 17 mirror pairs, $+0.003$ for the 6 control pairs.
+\item Opening/closing: $\Delta=+0.002$ $[-0.003,\,0.007]$.
+\item Only 4 of 17 mirror pairs exceed the largest control value ($+0.013$):
+\begin{itemize}
+\item camera turning up/down: $+0.119$
+\item uncovering/covering: $+0.020$
+\item moving away from/towards the camera: $+0.017$
+\item picking up/putting on a surface: $+0.017$
+\end{itemize}
+\end{itemize}
+\hd{Interpretation} Average similarity of \texttt{[cls]} shows almost no time effect, except for a few pairs with large motion.
+It mostly reflects objects and scenes, so the following experiments use trained probes instead.
+
+% ------------------------------------------------------------------
+\section{How much does reversal move a clip's own embedding?}
+\hd{Hypothesis} A clip and its reversal give the same output.
+\hd{Experiment} Compare each clip with modified copies of itself. Mirroring and a 0.5\,s shift serve as references for a harmless change.
+\hd{Details} $\mathrm{mean}_x\,\cs\big(f(x),f(g(x))\big)$ over the 3{,}368 validation clips, for $f\in\{\cls,\pv\}$ and each change $g$.
+The last two rows compare with another video instead.
+\hd{Results}
+\begin{center}\begin{tabular}{lcc}\toprule
+Change $g$ & $\cls$ & $\pv$ (patch mean)\\\midrule
+mirrored left-right & 0.990 & 0.987\\
+shifted by $\le0.5$\,s & 0.978 & 0.927\\
+\textbf{reversed} & \textbf{0.919} & \textbf{0.738}\\
+frames shuffled & 0.915 & 0.650\\
+middle frame repeated 16 times & 0.301 & 0.176\\
+another video, same class & 0.336 & 0.117\\
+another video, other class & 0.259 & 0.008\\\bottomrule\end{tabular}\end{center}
+\hd{Interpretation} The outputs differ, so the hypothesis is false. Reversal moves the patch mean much more than \texttt{[cls]}.
+This shows sensitivity to frame order, not yet knowledge of direction.
+
+% ------------------------------------------------------------------
+\section{Is a reversed clip read as the opposite action? (main result)}
+\hd{Hypothesis} The features encode the direction of time, so reversed ``closing'' is read as ``opening''.
+\hd{Experiment} For each pair, train a probe A vs B on forward clips only, then test it on reversed clips with their \emph{original} label.
+If time is ignored, accuracy is unchanged. If direction is encoded, accuracy falls below 50\%.
+\hd{Details}
+\begin{itemize}
+\item One probe per pair ($K=2$), on $f\in\{\cls,\pv\}$.
+\item About 200 training clips and 80 test clips per pair.
+\item Accuracy on reversed clips: $\mathbf 1\big[\arg\max z(f(\rev x))=\mathrm{label}(x)\big]$.
+\end{itemize}
+\hd{Results}
+\begin{center}\begin{tabular}{lcccc}\toprule
+& \multicolumn{2}{c}{$\cls$} & \multicolumn{2}{c}{$\pv$}\\
+Accuracy against the original label & forwards & reversed & forwards & reversed\\\midrule
+\textbf{17 mirror pairs (mean)} & 62.7\% & 43.3\% & \textbf{79.2\%} & \textbf{30.5\%}\\
+6 control pairs (mean) & 56.9\% & 57.3\% & 69.4\% & 67.7\%\\\midrule
+opening / closing & 52.5\% & 55.0\% & 70.0\% & 40.0\%\\
+uncovering / covering & 55.0\% & 35.0\% & 88.8\% & 18.8\%\\
+camera turning up / down & 95.0\% & 6.3\% & 93.8\% & 6.3\%\\
+pulling out / plugging in & 71.3\% & 63.8\% & 72.5\% & 67.5\%\\\bottomrule\end{tabular}\end{center}
+With $\pv$, reversed accuracy is below 50\% for 15 of 17 mirror pairs and 0 of 6 control pairs.
+Each single pair is uncertain by about $\pm10$ points.
+\hd{Interpretation}
+\begin{itemize}
+\item The patch tokens know the direction of time: predictions flip for mirror pairs and stay the same for controls.
+\item \texttt{[cls]} is at chance on opening/closing even forwards, which explains the null result of experiment 1.
+\item \texttt{[cls]} does flip for some pairs with large motion, such as camera movements.
+\end{itemize}
+
+% ------------------------------------------------------------------
+\section{Do mirroring and reversing cancel out?}
+\hd{Hypothesis} The model encodes the direction of motion, not only an ``unusual frame order''.
+\hd{Experiment}
+\begin{itemize}
+\item ``Pushing left to right'' becomes ``right to left'' if the clip is reversed \emph{or} mirrored, and returns to the original if both are applied.
+\item Vertical motion should react to reversal only.
+\end{itemize}
+\hd{Details} The pair probes of experiment 4, tested on $f(x)$, $f(\rev x)$, $f(\flip x)$ and $f(\flip(\rev x))$.
+\hd{Results} With $\pv$ (accuracy against the original label):
+\begin{center}\begin{tabular}{lcccc}\toprule
+Pair & original & reversed & mirrored & both\\\midrule
+pushing left / right & 72.5\% & 31.3\% & 26.3\% & 66.3\%\\
+pulling left / right & 70.0\% & 41.3\% & 30.0\% & 71.3\%\\
+camera turning left / right & 100\% & 3.8\% & 1.3\% & 98.8\%\\
+moving up / down & 77.5\% & 28.8\% & 76.3\% & 30.0\%\\\bottomrule\end{tabular}\end{center}
+With $\cls$, pushing and pulling stay at 46--50\% in all four columns.
+\hd{Interpretation} The patch tokens encode the actual direction of motion on screen.
+\texttt{[cls]} has no readable left/right direction for objects.
+
+% ------------------------------------------------------------------
+\section{Classification over all 174 classes}
+\hd{Hypothesis} Reversal also changes predictions when every class is possible.
+\hd{Experiment} Train a 174-class probe on forward clips and test it on modified clips.
+\hd{Details}
+\begin{itemize}
+\item $K=174$, trained on the 9{,}720 forward training clips, tested on the 3{,}368 validation clips.
+\item ``Mirror class predicted'' is measured on the 1{,}352 clips of the 17 mirror pairs: $\arg\max z = $ the partner class.
+\end{itemize}
+\hd{Results}
+\begin{center}\begin{tabular}{lcc}\toprule
+& $\cls$ & $\pv$\\\midrule
+top-1, forwards & 16.3\% & 22.7\%\\
+top-1, mirrored & 15.4\% & 19.2\%\\
+top-1, reversed & 8.0\% & 7.5\%\\
+top-1, shuffled & 5.0\% & 3.3\%\\
+top-1, one frame repeated & 1.6\% & 1.3\%\\
+own class predicted, forwards $\to$ reversed & 27.9\% $\to$ 9.1\% & 40.8\% $\to$ 6.2\%\\
+\textbf{mirror class predicted, forwards $\to$ reversed} & 7.8\% $\to$ 20.6\% & \textbf{4.4\% $\to$ 31.4\%}\\\bottomrule\end{tabular}\end{center}
+\hd{Interpretation} This confirms experiment 4 without restricting the choice to two classes. Here \texttt{[cls]} also shows some direction.
+
+% ------------------------------------------------------------------
+\section{Forward or backward?}
+\hd{Hypothesis} Whether a clip is played backwards can be read from its features, whatever the action.
+\hd{Experiment} Train a probe ``forward vs reversed'' on SSv2 and test it on new videos. Chance is 50\%.
+\hd{Details}
+\begin{itemize}
+\item $K=2$, trained on $f(x)\mapsto0$ and $f(\rev x)\mapsto1$ for the 9{,}720 training clips.
+\item \emph{Single}: accuracy on one clip.
+\item \emph{Paired}: given both versions of a video, is $z_1-z_0$ larger for the reversed one?
+\item \emph{Whole video}: the 16 frames are spread uniformly over the entire video instead of 2.6\,s.
+\item \emph{Unseen classes}: 6 folds over the 174 classes, so the probe never saw the test classes.
+\item \emph{UCF101}: 1{,}010 clips (10 per class), with no UCF101 training.
+\end{itemize}
+\hd{Results}
+\begin{center}\begin{tabular}{lcccc}\toprule
+& \multicolumn{2}{c}{$\cls$} & \multicolumn{2}{c}{$\pv$}\\
+Test & single & paired & single & paired\\\midrule
+SSv2 & 63.9\% & 75.3\% & 78.9\% & 85.0\%\\
+SSv2, whole video & 68.9\% & 80.8\% & \textbf{89.3\%} & 94.2\%\\
+SSv2, classes unseen by the probe & 62.0\% & 72.3\% & -- & --\\
+UCF101 & 50.8\% & 54.4\% & 52.5\% & 55.9\%\\\bottomrule\end{tabular}\end{center}
+\hd{Interpretation}
+\begin{itemize}
+\item The direction is readable on SSv2, but it barely transfers to UCF101.
+\item The probe partly uses shortcuts: it calls 93.9\% of shuffled clips ``reversed'' ($\cls$, experiment 8).
+\item A single frame's tokens already give 62\% (experiment 10).
+\item This is therefore weaker evidence than experiments 4 and 5.
+\end{itemize}
+
+% ------------------------------------------------------------------
+\section{Local motion or global order?}
+\hd{Hypothesis} The effect of reversal comes from motion between neighbouring frames.
+\hd{Experiment} Reverse the frames only inside blocks of $w$ frames, or reverse only the order of the blocks.
+\hd{Details}
+\begin{itemize}
+\item \emph{Local}: frame order $\pi(t)=w\lfloor t/w\rfloor+(w-1-t\bmod w)$; for $w=4$: 3\,2\,1\,0\,|\,7\,6\,5\,4\,|\,\dots
+\item \emph{Global}: $\pi(t)=w\,(16/w-1-\lfloor t/w\rfloor)+t\bmod w$; for $w=4$: 12\,13\,14\,15\,|\,8\,9\,10\,11\,|\,\dots
+\item $\cls$ only, on the 1{,}832 validation clips of the 46 pair classes, using the probes of experiments 4 and 7.
+\end{itemize}
+\hd{Results}
+\begin{center}\begin{tabular}{lccc}\toprule
+Order & mirror-pair accuracy & called ``reversed'' & $\cs$ to the original\\\midrule
+forwards & 62.7\% & 48.9\% & 1.000\\
+reversed & 43.2\% & 77.2\% & 0.906\\
+shuffled & 52.1\% & 93.9\% & 0.900\\\midrule
+local, $w=2$ / 4 / 8 & 61.3 / 57.6 / 52.7\% & 72.3 / 81.6 / 80.5\% & 0.992 / 0.976 / 0.964\\
+global, $w=2$ / 4 / 8 & 44.5 / 46.8 / 53.4\% & 88.0 / 89.8 / 83.2\% & 0.907 / 0.911 / 0.927\\\bottomrule\end{tabular}\end{center}
+\hd{Interpretation} For \texttt{[cls]}, what matters is the global order of events: reversing the blocks has almost the effect of
+full reversal, while reversing short blocks in place changes little. The patch tokens were not tested.
+
+% ------------------------------------------------------------------
+\section{Where in the network does \texttt{[cls]} hold direction?}
+\hd{Hypothesis} The direction exists in intermediate layers and is partly lost at the end.
+\hd{Experiment} Repeat experiments 4 and 7 on \texttt{[cls]} after each of the 24 blocks.
+\hd{Details}
+\begin{itemize}
+\item $\cls_\ell(x)\in\mathbb{R}^{1024}$ is \texttt{[cls]} at the output of block $\ell$, before the final LayerNorm.
+\item One pair probe per pair and per block. The forward/backward probe is fitted on 4{,}000 training videos per block.
+\end{itemize}
+\hd{Results}
+\begin{center}\begin{tabular}{lccccc}\toprule
+Block $\ell$ & 1 & 6 & 12 & 18 & 24\\\midrule
+mirror pairs, forwards & 52.2\% & 60.2\% & 65.0\% & \textbf{69.8\%} & 62.1\%\\
+mirror pairs, reversed & 51.1\% & 48.9\% & 41.6\% & 40.4\% & 44.1\%\\
+forward/backward probe & 50.6\% & 64.4\% & 64.2\% & 62.8\% & 64.1\%\\\bottomrule\end{tabular}\end{center}
+The forward/backward probe peaks at 67.0\% at block 8.
+\hd{Interpretation} The direction is most readable in the middle and late-middle blocks (pair probes best around blocks 16--20)
+and partly fades in the last blocks. Even at its best, \texttt{[cls]} stays below the final patch mean (79.2\%).
+
+% ------------------------------------------------------------------
+\section{Patch tokens frame by frame}
+\hd{Hypothesis} A frame's tokens depend on the frames before it, because each patch only attends to its own and earlier frames.
+\hd{Experiment}
+\begin{itemize}
+\item (a) Read forward vs backward from one position at a time.
+\item (b) Compare the same image seen with its past and with its future as context.
+\end{itemize}
+\hd{Details}
+\begin{itemize}
+\item (a) One probe ($K=2$) per position $t$, on $\pv_t(x)\mapsto0$ and $\pv_t(\rev x)\mapsto1$.
+\item (b) $\cs\big(\pv_t(x),\,\pv_{15-t}(\rev x)\big)$: the input image is the same in both. Each side is centred with the mean of its own position.
+\end{itemize}
+\hd{Results}
+\begin{itemize}
+\item (a) 62.1\% at the first position (one image only), rising steadily to 75.5\% at the last.
+\item (b) 0.37 for the first and last images, at most 0.52 in the middle of the clip.
+\end{itemize}
+\hd{Interpretation}
+\begin{itemize}
+\item The same image gets very different tokens depending on its context, so frame order is built into the patch tokens.
+\item The 62\% at the first position cannot come from motion: it means ``this looks like the start or end of an action''.
+\end{itemize}
+
+% ------------------------------------------------------------------
+\section*{Conclusion}
+\begin{itemize}
+\item \textbf{The patch tokens know the direction of time.} The strongest evidence comes from experiments 4 and 5:
+\begin{itemize}
+\item predictions flip to the opposite action, while control pairs do not move
+\item mirroring and reversing cancel out
+\end{itemize}
+\item \textbf{The \texttt{[cls]} token mostly does not.}
+\begin{itemize}
+\item It is at chance on opening/closing and on left/right object motion.
+\item It keeps some direction for large or camera motion (camera up/down: 95\% $\to$ 6\%).
+\end{itemize}
+\item \textbf{Consequence:} a classification head should read the patch tokens, not only \texttt{[cls]}.
+\item \textbf{Limits:}
+\begin{itemize}
+\item one checkpoint and one sample of videos
+\item about 80 test clips per pair
+\item SSv2 was part of LeVJEPA's unlabelled pretraining data
+\end{itemize}
+\end{itemize}
+
+\end{document}

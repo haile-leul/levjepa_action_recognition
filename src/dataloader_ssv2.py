@@ -11,6 +11,7 @@ which is a key of labels.json.
 from __future__ import annotations
 
 import json
+import os
 import random
 import warnings
 from pathlib import Path
@@ -91,20 +92,24 @@ class SSv2CachedTokens(Dataset):
         tokens.npy  int8 (N, 1, 16, 7, 7, 1024): average of blocks 14, 19, 24, each standardised,
                     patches pooled 2x2, stored as round(value * 32)
         labels.npy  int (N,)
+        cls.npy     float16 (N, 1024): the encoder's final [cls] token (after its last LayerNorm)
         meta.json   "done" = how many clips were actually encoded
     Videos are in a fixed random order, so the first max_clips are a random subset.
     Items are (int8 tokens (16, 7, 7, 1024), label); divide by SCALE on the GPU.
+    With with_cls=True, items are ((int8 tokens, float16 cls (1024,)), label).
     """
 
     SCALE = 32.0
 
-    def __init__(self, folder: str | Path, max_clips: int | None = None, num_classes: int = 174):
+    def __init__(self, folder: str | Path, max_clips: int | None = None, num_classes: int = 174,
+                 with_cls: bool = False):
         self.folder = Path(folder)
         meta = json.loads((self.folder / "meta.json").read_text())
         self.n = meta["done"] if max_clips is None else min(meta["done"], max_clips)
         self.labels = torch.from_numpy(np.load(self.folder / "labels.npy")[: self.n])
         self.num_classes = num_classes
-        self.tokens = None                # opened in each worker, see __getitem__
+        self.with_cls = with_cls
+        self.tokens = self.cls = None     # opened in each worker, see __getitem__
 
     def __len__(self):
         return self.n
@@ -112,4 +117,44 @@ class SSv2CachedTokens(Dataset):
     def __getitem__(self, i):
         if self.tokens is None:
             self.tokens = np.load(self.folder / "tokens.npy", mmap_mode="r")
-        return torch.from_numpy(np.array(self.tokens[i, 0])), self.labels[i]
+            self.cls = np.load(self.folder / "cls.npy", mmap_mode="r")
+        tokens = torch.from_numpy(np.array(self.tokens[i, 0]))
+        if self.with_cls:
+            return (tokens, torch.from_numpy(np.array(self.cls[i]))), self.labels[i]
+        return tokens, self.labels[i]
+
+
+class SSv2PackedTokens(Dataset):
+    """14x14 tokens stored on 4 bits by src/encode_14x14.py; same use as SSv2CachedTokens.
+
+    Items are (uint8 tokens (16, 14, 14, 512), label), or ((tokens, cls), label) with with_cls=True.
+    Two values per byte: decompress on the GPU with src.encode_14x14.unpack4.
+    Only the clips listed as done in status.json are used.
+    """
+
+    SHARD, SHAPE = 4096, (16, 14, 14, 512)
+
+    def __init__(self, folder: str | Path, split: str, status_file: str | Path, max_clips: int | None = None,
+                 num_classes: int = 174, with_cls: bool = False):
+        self.folder = Path(folder) / split
+        done = json.loads(Path(status_file).read_text())[split]["done"]
+        self.n = done if max_clips is None else min(done, max_clips)
+        self.labels = torch.from_numpy(np.load(self.folder / "labels.npy")[: self.n])
+        self.num_classes, self.with_cls = num_classes, with_cls
+        self.files, self.cls = {}, None       # opened in each worker
+
+    def __len__(self):
+        return self.n
+
+    def __getitem__(self, i):
+        first, size = i // self.SHARD * self.SHARD, int(np.prod(self.SHAPE))
+        if first not in self.files:
+            self.files[first] = open(self.folder / f"tokens_{first:06d}.bin", "rb", buffering=0)
+        data = bytearray(os.pread(self.files[first].fileno(), size, (i - first) * size))
+        assert len(data) == size, f"clip {i} is incomplete on disk"
+        tokens = torch.frombuffer(data, dtype=torch.uint8).reshape(self.SHAPE)
+        if not self.with_cls:
+            return tokens, self.labels[i]
+        if self.cls is None:
+            self.cls = np.load(self.folder / "cls.npy", mmap_mode="r")
+        return (tokens, torch.from_numpy(np.array(self.cls[i]))), self.labels[i]
