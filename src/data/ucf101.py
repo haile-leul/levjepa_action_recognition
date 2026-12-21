@@ -58,11 +58,48 @@ class UCF101(Dataset):
         # TODO: read classInd.txt and the split file, build
         #   self.classes:  list[str], index = 0-based label
         #   self.samples:  list[tuple[str, int]], (relative path, label)
-        raise NotImplementedError("UCF101 loader: to do")
+        lists = self.root / "ucfTrainTestlist"
+
+        def read_lines(path: Path) -> list[str]:
+            return [l.strip() for l in path.read_text().splitlines() if l.strip()]
+
+
+        self.classes = []
+        for k, line in enumerate(read_lines(lists / "classInd.txt"), start=1):
+            idx, name = line.split()
+            assert int(idx) == k, f"classInd.txt not in order at line {k}: {line!r}"
+            self.classes.append(name)
+        self.class_to_idx = {name: i for i, name in enumerate(self.classes)}
+
+        self.samples = []
+        for line in read_lines(lists / f"{split}list{fold:02d}.txt"):
+            parts = line.split()
+            rel = parts[0]
+            label = self.class_to_idx[rel.split("/")[0]]
+            if len(parts) > 1:
+                assert int(parts[1]) - 1 == label, f"label mismatch for {rel}"
+            self.samples.append((rel, label))
 
     def __len__(self) -> int:
         return len(self.samples)
 
     def __getitem__(self, i: int):
         # TODO: return {"video": (T, 3, S, S) tensor, "label": int, "path": str}
-        raise NotImplementedError
+        import warnings
+
+        from src.data.video import load_clip
+
+        rel, label = self.samples[i]
+        try:
+            clip = load_clip(
+                self.root / "UCF-101" / rel,
+                num_frames=self.num_frames,
+                image_size=self.image_size,
+                mean=self.mean,
+                std=self.std,
+                target_fps=self.target_fps,
+            )
+        except Exception as e: 
+            warnings.warn(f"skipping {rel}: {type(e).__name__}: {e}")
+            return None  # DataLoader needs a collate_fn that drops Nones
+        return {"video": clip, "label": label, "path": rel}

@@ -1,0 +1,21 @@
+# SSv2 template classification (174 classes) on frozen LeVJEPA tokens.
+seed: 0
+video_dir: /Data/aurelien.castillon/SSv2/20bn-something-something-v2
+label_dir: /Data/aurelien.castillon/SSv2/labels
+cache_dir: /Data/aurelien.castillon/features/ssv2_tokens    # int8 tokens, not in git
+results_dir: results/train
+weights_dir: weights
+num_classes: 174
+
+# How a video becomes encoder input. All use 16 frames.
+#   size   encoder input (height, width), multiples of 32
+#   resize "crop" = short side + centre crop (as in src/data/video.py), "squash" = whole frame
+#   fps    null = 16 frames spread over the whole video
+views:
+  crop224_7fps:  {size: [224, 224], resize: crop,   fps: 7.5}
+  crop224:       {size: [224, 224], resize: crop,   fps: null}
+  squash224:     {size: [224, 224], resize: squash, fps: null}
+  wide192x288:   {size: [192, 288], resize: squash, fps: null}
+
+# Left-right mirroring turns these classes into each other.
+flip_pairs: [[93, 94], [86, 87], [166, 167]]

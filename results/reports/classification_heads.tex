@@ -1,0 +1,298 @@
+\documentclass[10pt]{article}
+\usepackage[margin=2cm]{geometry}
+\usepackage{amsmath,amssymb,booktabs,enumitem,hyperref,microtype,array}
+\usepackage[T1]{fontenc}
+\setlist{nosep,leftmargin=1.4em}
+\makeatletter  % keep a heading with the lines that follow it (the needspace package is not installed here)
+\newcommand{\needspace}[1]{\par\penalty-100\begingroup\setlength{\dimen@}{#1}\vskip\z@\@plus\dimen@\penalty-100\vskip\z@\@plus-\dimen@\vskip\dimen@\penalty9999\vskip-\dimen@\vskip\z@skip\endgroup}
+\makeatother
+\emergencystretch=3em
+\setlength{\parindent}{0pt}\setlength{\parskip}{4pt}
+\newcommand{\hd}[1]{\par\needspace{5\baselineskip}\smallskip\textbf{#1}\par}
+\newcommand{\LN}{\operatorname{LN}}
+\newcommand{\drop}{\operatorname{drop}}
+\newcommand{\GELU}{\operatorname{GELU}}
+\newcommand{\softmax}{\operatorname{softmax}}
+
+\title{SSv2 classification heads on frozen LeVJEPA\\[2pt]\large Ten training runs}
+\author{}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+\vspace{-2em}
+
+\section*{Common setting}
+
+\textbf{Task.} Something-Something v2, 174 template classes (``Opening something''); the objects are not predicted.
+\begin{itemize}
+\item Training: 168{,}913 clips of the official train split.
+\item Validation: 24{,}777 clips of the official validation split.
+\end{itemize}
+
+\textbf{Encoder.} LeVJEPA-VideoMix-Large (ViT-L/16, 24 blocks, $D=1024$, block-causal attention, rotary positions).
+It is frozen; only the head is trained.
+
+\textbf{Encoder input.} 16 frames spread uniformly over the whole video. Each frame is squashed to 224$\times$224
+(the whole frame, no crop), with ImageNet normalisation. A clip is encoded once, with no augmentation.
+
+\textbf{Tokens given to the heads.}
+Let $Z^{(\ell)}\in\mathbb{R}^{16\times14\times14\times1024}$ be the patch tokens after block $\ell$.
+Block 24 is read after the final LayerNorm.
+\begin{itemize}
+\item \emph{7$\times$7 cache} (runs 1--9):
+\begin{itemize}
+\item Each $Z^{(\ell)}$, $\ell\in\{14,19,24\}$, is average-pooled over 2$\times$2 patches.
+\item Each layer is standardised per channel, with means $m_\ell$ and standard deviations $\sigma_\ell$ computed on the first 256 training clips.
+\item The three layers are averaged and divided by the standard deviation $s$ of that average:
+$X=\tfrac13\sum_\ell (Z^{(\ell)}-m_\ell)/\sigma_\ell \,/\, s\;\in\mathbb{R}^{16\times7\times7\times1024}$.
+\item Storage: int8, $\mathrm{round}(32X)$.
+\end{itemize}
+\item \emph{14$\times$14 cache} (run 10):
+\begin{itemize}
+\item Same as the 7$\times$7 cache without the pooling, so $X\in\mathbb{R}^{16\times14\times14\times1024}$, with statistics recomputed at 14$\times$14.
+\item Stored on 4 bits per value: code $=\mathrm{clamp}(\lfloor X/0.335\rfloor+8,\,0,\,15)$, value $=(\text{code}-7.5)\times0.335$.
+\item Rounding 4 bits costs $-0.1\pm0.15$ points of top-1 for a trained probe (tested on the 7$\times$7 cache).
+\end{itemize}
+\item \texttt{[cls]}: the final \texttt{[cls]} token $c\in\mathbb{R}^{1024}$ (after the final LayerNorm), stored in float16 without standardisation.
+It is used by head B only.
+\end{itemize}
+
+\textbf{Training data used.}
+\begin{itemize}
+\item Runs on ``113k clips'' use the first 113{,}616 clips of a fixed random order of the train split; the 7$\times$7 cache held only those at the time.
+\item Runs on ``all clips'' use all 168{,}913.
+\end{itemize}
+
+\section*{The two heads}
+
+\subsection*{Head A: per-frame attentive probe + temporal attention (\texttt{src/classification\_head.py})}
+
+Input $X\in\mathbb{R}^{T\times N\times D}$ with $T=16$, $N=49$ patches per frame and $D=1024$.
+
+\begin{enumerate}
+\item \textbf{Attentive probe} $\mathrm{AP}$, with a learnable query $q\in\mathbb{R}^D$ (initialised $\mathcal N(0,1)$) and
+$W_k,W_v\in\mathbb{R}^{D\times D}$ (no bias). For tokens $x_1..x_N$:
+\[
+a_i=\softmax_i\!\Big(\frac{(W_kx_i)\cdot q}{\sqrt D}\Big),\qquad
+\mathrm{AP}(x_{1..N})=\sum_i a_i\,W_vx_i\;+\;q\quad(\text{the ``$+\,q$'' is the residual / skip connection}).
+\]
+It has a single attention head.
+\item \textbf{Per frame}, with one probe shared by all frames: $f_t=\mathrm{AP}_1(X_t)\in\mathbb{R}^D$, for $t=0..15$.
+\item \textbf{Time position}: $h_t=f_t+\alpha\,\mathrm{PE}_t$.
+\begin{itemize}
+\item Sinusoidal encoding: $\mathrm{PE}_{t,2i}=\sin(t/1000^{2i/D})$ and $\mathrm{PE}_{t,2i+1}=\cos(t/1000^{2i/D})$.
+\item $\alpha$ is a learnable scalar, initialised to 1.
+\end{itemize}
+\item \textbf{Temporal self-attention} (\texttt{nn.MultiheadAttention}, 4 heads, with input and output projections and biases), with a residual:
+$H=h+\mathrm{MHA}(\LN(h),\LN(h),\LN(h))$.
+\item \textbf{Pooling over time}: $g=\mathrm{AP}_2(\LN(H_0),\dots,\LN(H_{15}))\in\mathbb{R}^D$.
+\item \textbf{MLP} (hidden widths $d_1,\dots$; default $d_1=512$), with dropout $p$ before every linear layer:
+$z=W_2\,\drop(\GELU(W_1\,\drop(g)))$, giving 174 logits.
+\end{enumerate}
+
+Trainable parameters:
+\begin{itemize}
+\item 9.01M with the default MLP $1024\to512\to174$
+\item 16.97M with the MLP $1024\to4096\to1024\to174$
+\end{itemize}
+
+\subsection*{Head B: the LeVJEPA paper's probe (\texttt{src/paper\_probe.py})}
+
+The LeVJEPA paper uses V-JEPA's attentive probe ``without modification''. This is a copy of V-JEPA's
+\texttt{AttentiveClassifier} with one cross-attention block.
+
+\begin{enumerate}
+\item \textbf{Input}: every token at once, $X=[c;\,\text{all patch tokens}]\in\mathbb{R}^{L\times D}$.
+\begin{itemize}
+\item $L=1+16\cdot49=785$ (7$\times$7) or $L=1+16\cdot196=3137$ (14$\times$14).
+\item There is no position encoding in the head; positions are rotary embeddings inside the encoder.
+\end{itemize}
+\item \textbf{Cross-attention} from one learnable query $q_0\in\mathbb{R}^{D}$ (truncated normal, std 0.02), 16 heads of size 64:
+\[
+Q=W_qq_0+b_q,\quad [K;V]=W_{kv}\LN_1(X)+b_{kv},\quad
+y=\mathrm{concat}_{h=1..16}\,\softmax\!\Big(\frac{Q_hK_h^\top}{\sqrt{64}}\Big)V_h,\quad q_1=q_0+y.
+\]
+As in V-JEPA's code, there is no output projection after the attention.
+\item \textbf{MLP with residual}, 4$\times$ wide: $q_2=q_1+W_2\,\drop(\GELU(W_1\,\drop(\LN_2(q_1))+b_1))+b_2$, with $1024\to4096\to1024$.
+\item \textbf{Classifier}: $z=W_c\,\drop(q_2)+b_c$, with $1024\to174$.
+\end{enumerate}
+
+Notes:
+\begin{itemize}
+\item V-JEPA has no dropout; $\drop$ is the identity in runs 6--7 and has $p=0.2$ in runs 9--10.
+\item Initialisation follows V-JEPA: linear weights truncated normal (std 0.02), zero biases, and the second MLP layer divided by $\sqrt2$.
+\item 12.78M parameters, including 1.05M in an output projection that V-JEPA creates but never uses.
+\end{itemize}
+
+\section*{Training and evaluation}
+
+\textbf{Training}, the same for every run:
+\begin{itemize}
+\item Optimiser: AdamW ($\beta=(0.9,\,0.999)$). Weight decay applies only to parameters with at least 2 dimensions (no biases, LayerNorms or scalars).
+\item Learning rate: linear warm-up, then cosine decay to 0.
+\item Loss: cross-entropy with label smoothing.
+\item Gradients clipped at norm 1.0; bfloat16 autocast; seed 0.
+\item Each epoch reads the training clips in a new random order.
+\end{itemize}
+
+Two training recipes are used:
+\begin{center}\begin{tabular}{lll}\toprule
+& \textbf{Recipe M} (``my settings'') & \textbf{Recipe P} (V-JEPA's SSv2 recipe)\\\midrule
+batch size & 128 & 256\\
+learning rate & $10^{-4}$ (varied in runs 1--3) & $10^{-3}$\\
+warm-up & 500 steps & none\\
+weight decay & 0.05, constant & 0.01, cosine to $10^{-6}$\\
+label smoothing & 0.1 & 0\\
+dropout & 0.2 & 0\\
+epochs & 15 & 20\\\bottomrule\end{tabular}\end{center}
+
+\textbf{Evaluation.}
+\begin{itemize}
+\item \emph{Selection}: the first 2{,}000 validation clips are scored every 2{,}000 steps (1{,}000 for recipe P) and at the end of each epoch.
+The best checkpoint on them is \texttt{best.pt}.
+\item \textbf{Validation top-1} (reported below) is measured on the other \textbf{22{,}777 held-out validation clips}, never used to choose anything.
+\item The 95\% interval is about $\pm0.65$ points.
+\item \emph{last} = the head at the end of training; \emph{best} = \texttt{best.pt}.
+\item \textbf{Train top-1} = accuracy on the training batches of the last 50 steps, in training mode (dropout on, when there is dropout).
+\item Runs 1--3 were only scored at \emph{best}.
+\end{itemize}
+
+% ------------------------------------------------------------------
+\section{Head A, learning rate $10^{-3}$}
+\hd{Architecture} Head A, MLP $1024\to512\to174$, 9.01M parameters, 7$\times$7 tokens.
+\hd{Training} Recipe M with learning rate $10^{-3}$, 113k clips, 15 epochs (13{,}305 steps).
+\hd{Results}
+\begin{itemize}
+\item Train top-1: 59.1\%.
+\item Validation top-1 (best, step 12{,}000): \textbf{40.9\%}; top-5 71.3\%.
+\item Training accuracy drops once the learning rate reaches its peak: $10^{-3}$ is too high for this head.
+\end{itemize}
+
+\section{Head A, learning rate $3\cdot10^{-4}$}
+\hd{Architecture} Head A, MLP $1024\to512\to174$, 9.01M parameters, 7$\times$7 tokens.
+\hd{Training} Recipe M with learning rate $3\cdot10^{-4}$, 113k clips, 15 epochs.
+\hd{Results}
+\begin{itemize}
+\item Train top-1: 83.6\%.
+\item Validation top-1 (best, step 12{,}418): \textbf{48.0\%}; top-5 77.4\%.
+\end{itemize}
+
+\section{Head A, learning rate $10^{-4}$}
+\hd{Architecture} Head A, MLP $1024\to512\to174$, 9.01M parameters, 7$\times$7 tokens.
+\hd{Training} Recipe M, 113k clips, 15 epochs.
+\hd{Results}
+\begin{itemize}
+\item Train top-1: 82.6\%.
+\item Validation top-1 (best, step 6{,}000, epoch 7): \textbf{49.1\%}; top-5 78.6\%.
+\item On the selection clips, accuracy stops improving after about 7 epochs while training accuracy keeps rising: the head overfits.
+\end{itemize}
+
+\section{Head A without the residual of the last probe}
+\hd{Architecture} Head A with the ``$+\,q$'' removed in $\mathrm{AP}_2$ only: $g=\sum_t a_t\,W_v\LN(H_t)$.
+The per-frame probe and the temporal attention keep their residuals. 9.01M parameters, 7$\times$7 tokens.
+\hd{Training} Recipe M, 113k clips, 15 epochs (same as run 3).
+\hd{Results}
+\begin{itemize}
+\item Train top-1: 82.1\%.
+\item Validation top-1: \textbf{49.2\%} (last), 49.0\% (best); top-5 77.9\% / 78.3\%.
+\item No measurable difference with run 3.
+\end{itemize}
+
+\section{Head A with a large MLP}
+\hd{Architecture} Head A with the MLP $1024\to4096\to1024\to174$:
+$z=W_3\,\drop(\GELU(W_2\,\drop(\GELU(W_1\,\drop(g)))))$. 16.97M parameters, 7$\times$7 tokens.
+\hd{Training} Recipe M, 113k clips, 15 epochs.
+\hd{Results}
+\begin{itemize}
+\item Train top-1: 88.2\%.
+\item Validation top-1: \textbf{49.5\%} (last), 49.7\% (best); top-5 79.0\% / 79.4\%.
+\item +0.4 to +0.6 points over run 3, within the margin, for almost twice the parameters.
+\end{itemize}
+
+\section{Head B with V-JEPA's recipe, 113k clips}
+\hd{Architecture} Head B attending to \texttt{[cls]} and the 784 tokens (7$\times$7), no dropout, 12.78M parameters.
+\hd{Training} Recipe P, 113k clips, 20 epochs (8{,}860 steps).
+\hd{Results}
+\begin{itemize}
+\item Train top-1: 100.0\%.
+\item Validation top-1: \textbf{50.2\%} (last), 50.2\% (best); top-5 77.7\% / 77.8\%.
+\item Selection accuracy reaches 49\% after 3 epochs, dips to 46\% while the training loss goes to 0, then comes back to 50\% as the learning rate decays.
+\end{itemize}
+
+\section{Head B with V-JEPA's recipe, all clips}
+\hd{Architecture} Same as run 6.
+\hd{Training} Recipe P, all 168{,}913 clips, 20 epochs (13{,}180 steps).
+\hd{Results}
+\begin{itemize}
+\item Train top-1: 100.0\%.
+\item Validation top-1: \textbf{51.9\%} (last), 51.6\% (best); top-5 79.5\% / 79.4\%.
+\end{itemize}
+
+\section{Head A, all clips}
+\hd{Architecture} Same as run 3 (head A, MLP $1024\to512\to174$, 9.01M parameters, 7$\times$7 tokens).
+\hd{Training} Recipe M, all 168{,}913 clips, 15 epochs (19{,}785 steps).
+\hd{Results}
+\begin{itemize}
+\item Train top-1: 81.6\%.
+\item Validation top-1: \textbf{51.3\%} (last), 50.9\% (best); top-5 79.6\% / 80.2\%.
+\item +2.2 points over run 3 from the additional training clips.
+\end{itemize}
+
+\section{Head B with recipe M, all clips}
+\hd{Architecture} Head B as in run 7, with dropout $p=0.2$ before $W_1$, $W_2$ and $W_c$. 12.78M parameters, 7$\times$7 tokens.
+\hd{Training} Recipe M, all 168{,}913 clips, 15 epochs (exactly the settings of run 8).
+\hd{Results}
+\begin{itemize}
+\item Train top-1: 96.5\%.
+\item Validation top-1: \textbf{56.6\%} (last), 56.4\% (best); top-5 83.3\% / 83.7\%.
+\item +4.7 points over the same head with recipe P (run 7), and +5.3 over head A with the same recipe (run 8).
+\end{itemize}
+
+\section{Head B with recipe M, all clips, 14$\times$14 tokens}
+\hd{Architecture} Head B as in run 9, attending to \texttt{[cls]} and $16\times196=3{,}136$ tokens (14$\times$14 cache, 4 bits). 12.78M parameters.
+\hd{Training} Recipe M, all 168{,}913 clips, 15 epochs.
+\hd{Results}
+\begin{itemize}
+\item Train top-1: 96.9\%.
+\item Validation top-1: \textbf{58.1\%} (last), 58.1\% (best); top-5 84.4\% / 85.0\%.
+\item On all 24{,}777 validation clips: 58.1\%.
+\item +1.5 points over 7$\times$7 (run 9).
+\end{itemize}
+
+% ------------------------------------------------------------------
+\section*{Summary}
+\begin{center}\begin{tabular}{rlllcrcc}\toprule
+& Head & Tokens & Recipe & Clips & Params & Train top-1 & \textbf{Val top-1}\\\midrule
+1 & A & 7$\times$7 & M, lr $10^{-3}$ & 113k & 9.0M & 59.1\% & 40.9\%$^*$\\
+2 & A & 7$\times$7 & M, lr $3\cdot10^{-4}$ & 113k & 9.0M & 83.6\% & 48.0\%$^*$\\
+3 & A & 7$\times$7 & M & 113k & 9.0M & 82.6\% & 49.1\%$^*$\\
+4 & A, no residual in AP$_2$ & 7$\times$7 & M & 113k & 9.0M & 82.1\% & 49.2\%\\
+5 & A, MLP 4096--1024 & 7$\times$7 & M & 113k & 17.0M & 88.2\% & 49.5\%\\
+6 & B & 7$\times$7 + cls & P & 113k & 12.8M & 100.0\% & 50.2\%\\
+7 & B & 7$\times$7 + cls & P & 169k & 12.8M & 100.0\% & 51.9\%\\
+8 & A & 7$\times$7 & M & 169k & 9.0M & 81.6\% & 51.3\%\\
+9 & B, dropout 0.2 & 7$\times$7 + cls & M & 169k & 12.8M & 96.5\% & 56.6\%\\
+10 & B, dropout 0.2 & 14$\times$14 + cls & M & 169k & 12.8M & 96.9\% & \textbf{58.1\%}\\\bottomrule
+\end{tabular}\end{center}
+Validation top-1 is on the 22{,}777 held-out clips at the last step ($^*$: at \texttt{best.pt}; the last step was not scored).
+The LeVJEPA paper reports 55.0\% for its ViT-L, with V-JEPA's protocol:
+\begin{itemize}
+\item 2 clips of 16 frames, stride 4
+\item augmentation during training
+\item $2\times3$ views averaged at test time
+\item recipe P
+\end{itemize}
+Our protocol differs (one fixed view per clip, average of three layers), so the comparison is indicative.
+
+\textbf{Observations.}
+\begin{itemize}
+\item Training recipe: with head B, recipe M adds 4.7 points (run 7 $\to$ 9). Six settings change at once, so the cause is not isolated.
+\item Head design: with the same recipe and data, head B beats head A by 5.3 points (run 8 $\to$ 9).
+\item Data: more training clips add 1.7--2.2 points (runs 3 $\to$ 8 and 6 $\to$ 7).
+\item Resolution: 14$\times$14 tokens add 1.5 points (run 9 $\to$ 10).
+\item Head A variants (residual of AP$_2$, MLP width) change less than the margin of error.
+\item Each configuration was trained once (seed 0), so differences below about 1 point are not conclusive.
+\end{itemize}
+
+\end{document}
